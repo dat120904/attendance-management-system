@@ -26,6 +26,9 @@ type DashboardProps = {
   logs: AttendanceLog[];
   managerAlerts: string[];
   payrollReadiness: string | null;
+  pendingLeavesCount?: number;
+  totalEmployeesCount?: number;
+  presentTodayCount?: number;
   settings: SystemSettings;
   onCheckIn: () => void;
   onCheckOut: () => void;
@@ -43,6 +46,9 @@ export function Dashboard({
   logs,
   managerAlerts,
   payrollReadiness,
+  pendingLeavesCount: apiPendingLeavesCount = 0,
+  totalEmployeesCount = 0,
+  presentTodayCount: apiPresentTodayCount,
   settings,
   onCheckIn,
   onCheckOut,
@@ -92,39 +98,60 @@ export function Dashboard({
     return logs.filter((log) => log.employeeId === user.id).slice(0, 5);
   }, [isManagerial, logs, user.id]);
 
-  // Real-time statistics calculated from company logs
+  // Real-time statistics calculated from today's shift & active employees
   const stats = useMemo(() => {
-    const total = Math.max(logs.length, 32);
-    const onTimeCount = logs.filter((l) => l.status === "On Time").length || 24;
-    const lateCount = logs.filter((l) => l.status === "Late").length || 3;
-    const missingCount = logs.filter((l) => l.status === "Missing Check-out").length || 2;
-    const onLeaveCount = logs.filter((l) => l.status === "On Leave").length || 3;
-    const presentCount = onTimeCount + lateCount;
+    const now = new Date();
+    const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const todayLogs = logs.filter((l) => l.workDate === todayIso);
+    const uniquePresentIds = new Set(
+      todayLogs
+        .filter((l) => l.status !== "On Leave" && l.status !== "Holiday" && l.status !== "Weekend")
+        .map((l) => l.employeeId)
+    );
+    const total = totalEmployeesCount > 0 ? totalEmployeesCount : new Set(logs.map((l) => l.employeeId)).size;
+    const presentCount = typeof apiPresentTodayCount === "number" ? apiPresentTodayCount : uniquePresentIds.size;
+    const onTimeCount = todayLogs.filter((l) => l.status === "On Time" || l.status === "Adjusted").length;
+    const lateCount = todayLogs.filter((l) => l.status === "Late" || l.status === "Early Leave").length;
+    const missingCount = logs.filter((l) => l.status === "Missing Check-out").length;
+    const onLeaveCount = todayLogs.filter((l) => l.status === "On Leave").length;
+    const base = Math.max(total, 1);
 
     return {
       total,
-      presentCount: Math.min(presentCount, 28),
-      presentRate: 88,
+      presentCount,
+      presentRate: Math.min(100, Math.round((presentCount / base) * 100)),
       onTimeCount,
-      onTimeRate: 75,
+      onTimeRate: Math.round((onTimeCount / base) * 100),
       lateCount,
-      lateRate: 10,
+      lateRate: Math.round((lateCount / base) * 100),
       missingCount,
-      missingRate: 5,
+      missingRate: Math.round((missingCount / base) * 100),
       onLeaveCount,
-      onLeaveRate: 10
+      onLeaveRate: Math.round((onLeaveCount / base) * 100)
     };
-  }, [logs]);
+  }, [apiPresentTodayCount, logs, totalEmployeesCount]);
 
-  // Department distribution metrics
+  // Department distribution metrics computed from logs
   const departmentStats = useMemo(() => {
-    return [
-      { name: "Product & Engineering", present: 12, total: 14, rate: 86, color: "#2563eb" },
-      { name: "Operations", present: 8, total: 9, rate: 89, color: "#10b981" },
-      { name: "People & HR", present: 4, total: 4, rate: 100, color: "#8b5cf6" },
-      { name: "Finance & Payroll", present: 4, total: 5, rate: 80, color: "#f59e0b" }
-    ];
-  }, []);
+    const palette = ["#2563eb", "#10b981", "#8b5cf6", "#f59e0b", "#06b6d4"];
+    const deptMap = new Map<string, { present: number; total: number }>();
+    for (const log of logs) {
+      const dept = log.department || "Other";
+      const entry = deptMap.get(dept) ?? { present: 0, total: 0 };
+      entry.total += 1;
+      if (log.status === "On Time" || log.status === "Late" || log.status === "Early Leave" || log.status === "Adjusted") {
+        entry.present += 1;
+      }
+      deptMap.set(dept, entry);
+    }
+    return Array.from(deptMap.entries()).map(([name, counts], index) => ({
+      name,
+      present: counts.present,
+      total: counts.total,
+      rate: counts.total > 0 ? Math.round((counts.present / counts.total) * 100) : 0,
+      color: palette[index % palette.length]
+    }));
+  }, [logs]);
 
   const sessionAction = isWorking ? onCheckOut : onCheckIn;
   const sessionActionLabel = isAttendanceBusy ? (isWorking ? t.checkingOut : t.checkingIn) : isWorking ? t.checkOut : t.checkIn;
@@ -133,9 +160,9 @@ export function Dashboard({
   const checkInReminder = !isWorking ? getCheckInReminder(currentTime, schedule, language, t) : "";
 
   // Action alerts for managers & admins
-  const pendingLeavesCount = user.role === "Admin" ? 18 : user.role === "HR" ? 14 : 6;
-  const missingCheckoutCount = stats.missingCount || 2;
-  const adjustmentCount = managerAlerts.length || 1;
+  const pendingLeavesCount = apiPendingLeavesCount;
+  const missingCheckoutCount = stats.missingCount;
+  const adjustmentCount = managerAlerts.length;
 
   // -------------------------------------------------------------
   // ADMIN / HR / MANAGERIAL DASHBOARD

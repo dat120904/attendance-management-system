@@ -10,7 +10,7 @@ import {
   updateLeaveRequest,
   updateLeaveWorkflow
 } from "../api";
-import type { AttendanceLog, LeaveAttachment, LeaveRequest, LeaveType, LeaveWorkflowConfig, User } from "../types";
+import type { AttendanceLog, LeaveAttachment, LeaveRequest, LeaveType, LeaveWorkflowConfig, SystemSettings, User } from "../types";
 import type { Translation } from "../i18n";
 import { formatLogDate } from "../utils/time";
 import { translateDepartment, translateLeaveReason } from "../utils/localize";
@@ -19,6 +19,7 @@ type LeaveRequestsPageProps = {
   authToken: string | null;
   requests: LeaveRequest[];
   workflowConfig: LeaveWorkflowConfig;
+  settings?: SystemSettings;
   onRequestsChange: (requests: LeaveRequest[]) => void;
   onWorkflowConfigChange: (workflow: LeaveWorkflowConfig) => void;
   onAttendanceLogsCreated: (logs: AttendanceLog[]) => void;
@@ -33,6 +34,7 @@ export function LeaveRequestsPage({
   authToken,
   requests,
   workflowConfig,
+  settings,
   onRequestsChange,
   onWorkflowConfigChange,
   onAttendanceLogsCreated,
@@ -106,7 +108,7 @@ export function LeaveRequestsPage({
   const approvableRequests = useMemo(() => scopedRequests.filter((request) => canApprove(user, request)), [scopedRequests, user]);
   const selectedApprovals = approvableRequests.filter((request) => selectedRequestIds.includes(request.id));
   const areAllApprovableSelected = approvableRequests.length > 0 && selectedApprovals.length === approvableRequests.length;
-  const requestedDays = calculateDays(form.startDate, form.endDate);
+  const requestedDays = calculateDays(form.startDate, form.endDate, settings);
   const remainingLeaveAfterRequest = user.remainingLeaveDays - requestedDays;
 
   async function handleCreate(event: FormEvent<HTMLFormElement>) {
@@ -601,11 +603,22 @@ function updateRequestList(requests: LeaveRequest[] | null, updatedRequest: Leav
   return requests.map((request) => (request.id === updatedRequest.id ? updatedRequest : request));
 }
 
-function calculateDays(startDate: string, endDate: string) {
+function calculateDays(startDate: string, endDate: string, settings?: SystemSettings) {
   const start = new Date(`${startDate}T00:00:00`);
   const end = new Date(`${endDate}T00:00:00`);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) return 0;
-  return Math.floor((end.getTime() - start.getTime()) / 86400000) + 1;
+  const workDays = settings?.workSchedules[0]?.workDays?.length ? settings.workSchedules[0].workDays : [1, 2, 3, 4, 5];
+  const holidays = settings?.holidays ?? [];
+  let count = 0;
+  const cursor = new Date(start.getTime());
+  while (cursor <= end) {
+    const dayOfWeek = cursor.getDay();
+    const isoDate = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, "0")}-${String(cursor.getDate()).padStart(2, "0")}`;
+    const isHoliday = holidays.some((holiday) => isoDate >= holiday.startDate && isoDate <= holiday.endDate);
+    if (workDays.includes(dayOfWeek) && !isHoliday) count += 1;
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return count;
 }
 
 function hasOverlap(requests: LeaveRequest[], startDate: string, endDate: string, employeeId: string, ignoredRequestId?: string) {

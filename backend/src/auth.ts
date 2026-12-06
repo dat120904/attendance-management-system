@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { prisma } from "./db.js";
+import { systemSettings } from "./data.js";
 import { sendPasswordResetEmail } from "./email.js";
 import { hashPassword, verifyPassword } from "./security.js";
 import type { User, UserRole } from "./types.js";
@@ -17,7 +18,8 @@ export async function registerAccount(input: { name: string; email: string; role
   const email = input.email.trim().toLowerCase();
   const exists = await prisma.user.findUnique({ where: { email }, select: { id: true } });
   if (exists) return { error: "Email already exists", status: 409 as const };
-  const record = await prisma.user.create({ data: { id: randomUUID(), name: input.name.trim(), email, role: apiRoleToDatabase(input.role), subtitle: input.department.trim(), department: input.department.trim(), remainingLeaveDays: 12, locked: false, employmentStatus: "ACTIVE", passwordHash: hashPassword(input.password) } });
+  const defaultLeaveDays = systemSettings.leavePolicy.defaultAnnualLeaveDays > 0 ? systemSettings.leavePolicy.defaultAnnualLeaveDays : 12;
+  const record = await prisma.user.create({ data: { id: randomUUID(), name: input.name.trim(), email, role: apiRoleToDatabase(input.role), subtitle: input.department.trim(), department: input.department.trim(), remainingLeaveDays: defaultLeaveDays, locked: false, employmentStatus: "ACTIVE", passwordHash: hashPassword(input.password) } });
   const token = await createAuthSession(record.id);
   return { token, user: publicUser(databaseUserToApi(record)) };
 }

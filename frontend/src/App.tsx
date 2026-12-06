@@ -73,6 +73,9 @@ export default function App() {
   const [, setSupportTickets] = useState<SupportTicket[]>([]);
   const [managerAlerts, setManagerAlerts] = useState<string[]>([]);
   const [payrollReadiness, setPayrollReadiness] = useState<string | null>(null);
+  const [pendingLeavesCount, setPendingLeavesCount] = useState<number>(0);
+  const [totalEmployeesCount, setTotalEmployeesCount] = useState<number>(0);
+  const [presentTodayCount, setPresentTodayCount] = useState<number>(0);
   const [attendanceMessage, setAttendanceMessage] = useState("");
   const [attendanceError, setAttendanceError] = useState("");
   const [isAttendanceBusy, setIsAttendanceBusy] = useState(false);
@@ -83,6 +86,9 @@ export default function App() {
     setLogs(result.logs);
     setManagerAlerts(result.managerAlerts);
     setPayrollReadiness(result.payrollReadiness);
+    setPendingLeavesCount(result.pendingLeavesCount ?? 0);
+    setTotalEmployeesCount(result.totalEmployeesCount ?? 0);
+    setPresentTodayCount(result.presentTodayCount ?? 0);
     const settingsResult = await fetchSettings(token);
     setSystemSettings(settingsResult.settings);
     if (authenticatedUser) setUser({ ...authenticatedUser, remainingLeaveDays: result.remainingLeaveDays });
@@ -293,6 +299,9 @@ export default function App() {
             logs={logs}
             managerAlerts={managerAlerts}
             payrollReadiness={payrollReadiness}
+            pendingLeavesCount={pendingLeavesCount}
+            totalEmployeesCount={totalEmployeesCount}
+            presentTodayCount={presentTodayCount}
             settings={systemSettings}
             onCheckIn={requestAttendanceAction}
             onCheckOut={requestAttendanceAction}
@@ -307,6 +316,7 @@ export default function App() {
             authToken={authToken}
             requests={leaveRequests}
             workflowConfig={leaveWorkflowConfig}
+            settings={systemSettings}
             onRequestsChange={setLeaveRequests}
             onWorkflowConfigChange={setLeaveWorkflowConfig}
             onAttendanceLogsCreated={(createdLogs) => setLogs((current) => [...createdLogs, ...current])}
