@@ -13,6 +13,7 @@ import { prisma } from "./db.js";
 import { isEmailConfigured } from "./email.js";
 import { calculateAttendance, getLocalDateContext } from "./attendance.js";
 import { getManagerAssignmentError, isActiveManager, normalizeManagerId } from "./managerAssignment.js";
+import { computeTotalPayableHours, countBusinessDays, getWorkingDates, roundHours } from "./workflowLogic.js";
 
 const port = Number(process.env.PORT ?? 4000);
 const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? process.env.FRONTEND_URL ?? "http://localhost:5173")
@@ -174,14 +175,43 @@ const server = createServer(async (request, response) => {
       const day = weekStart.getDay();
       weekStart.setDate(weekStart.getDate() - (day === 0 ? 6 : day - 1));
       weekStart.setHours(0, 0, 0, 0);
-      const [records, activeSession, weeklyLogs, nextHoliday, unresolvedCount, latestPayroll] = await Promise.all([
-        prisma.attendanceLog.findMany({ where: user.role === "Employee" ? { employeeId: user.id } : {}, include: { employee: true }, orderBy: { workDate: "desc" }, take: 50 }),
+      const teamFilter = user.role === "Manager" ? { OR: [{ managerId: user.id }, { employeeId: user.id }] } : user.role === "Employee" ? { employeeId: user.id } : {};
+      const pendingLeaveWhere = user.role === "Manager"
+        ? { status: "PENDING_MANAGER" as const, managerId: user.id }
+        : user.role === "HR"
+          ? { status: "PENDING_HR" as const }
+          : user.role === "Admin"
+            ? { status: { in: ["PENDING_MANAGER" as const, "PENDING_HR" as const] } }
+            : { employeeId: user.id, status: { in: ["PENDING_MANAGER" as const, "PENDING_HR" as const] } };
+      const employeeCountWhere = user.role === "Manager"
+        ? { employmentStatus: "ACTIVE" as const, locked: false, OR: [{ id: user.id }, { managerId: user.id }] }
+        : { employmentStatus: "ACTIVE" as const, locked: false };
+      const todayIso = getLocalDateContext(now).isoDate;
+      const todayWorkDate = dateOnlyValue(todayIso);
+      const [records, activeSession, weeklyLogs, nextHoliday, unresolvedCount, latestPayroll, pendingLeavesCount, totalEmployeesCount, activeSessionsInScope, todayLogsInScope] = await Promise.all([
+        prisma.attendanceLog.findMany({ where: teamFilter, include: { employee: true }, orderBy: { workDate: "desc" }, take: 50 }),
         prisma.attendanceSession.findUnique({ where: { employeeId: user.id } }),
         prisma.attendanceLog.findMany({ where: { employeeId: user.id, workDate: { gte: weekStart, lte: now } }, select: { totalMinutes: true } }),
         prisma.holiday.findFirst({ where: { endDate: { gte: now } }, orderBy: { startDate: "asc" } }),
-        prisma.attendanceLog.count({ where: { OR: [{ status: "MISSING_CHECK_OUT" }, { adjustmentStatus: "PENDING" }] } }),
-        prisma.payrollPeriod.findFirst({ orderBy: { startDate: "desc" }, select: { warnings: true, rows: { select: { id: true } } } })
+        prisma.attendanceLog.count({ where: { ...teamFilter, OR: [{ status: "MISSING_CHECK_OUT" }, { adjustmentStatus: "PENDING" }] } }),
+        prisma.payrollPeriod.findFirst({ orderBy: { startDate: "desc" }, select: { warnings: true, rows: { select: { id: true } } } }),
+        prisma.leaveRequest.count({ where: pendingLeaveWhere }),
+        prisma.user.count({ where: employeeCountWhere }),
+        prisma.attendanceSession.findMany({ where: { employee: employeeCountWhere }, select: { employeeId: true, checkInAt: true } }),
+        prisma.attendanceLog.findMany({ where: { ...teamFilter, workDate: todayWorkDate }, select: { employeeId: true, status: true } })
       ]);
+      const presentEmployeeIds = new Set<string>();
+      for (const sessionItem of activeSessionsInScope) {
+        if (getLocalDateContext(sessionItem.checkInAt).isoDate === todayIso) {
+          presentEmployeeIds.add(sessionItem.employeeId);
+        }
+      }
+      for (const logItem of todayLogsInScope) {
+        if (logItem.status !== "ON_LEAVE" && logItem.status !== "HOLIDAY" && logItem.status !== "WEEKEND") {
+          presentEmployeeIds.add(logItem.employeeId);
+        }
+      }
+      const presentTodayCount = presentEmployeeIds.size;
       const weeklyMinutes = weeklyLogs.reduce((sum, log) => sum + log.totalMinutes, 0);
       const payrollReadiness = latestPayroll ? `${Math.max(0, Math.round((1 - latestPayroll.warnings.length / Math.max(1, latestPayroll.rows.length)) * 100))}% ready` : "Not calculated";
       sendJson(response, 200, {
@@ -195,15 +225,21 @@ const server = createServer(async (request, response) => {
         nextHoliday: nextHoliday ? { name: nextHoliday.name, dateRange: `${nextHoliday.startDate.toISOString().slice(0, 10)} - ${nextHoliday.endDate.toISOString().slice(0, 10)}` } : null,
         logs: records.map(databaseAttendanceLogToApi),
         managerAlerts: canViewTeamDashboard(user.role) && unresolvedCount > 0 ? [`${unresolvedCount} unresolved attendance item(s)`] : [],
-        payrollReadiness: user.role === "Payroll" || user.role === "Admin" ? payrollReadiness : null
+        payrollReadiness: user.role === "Payroll" || user.role === "Admin" ? payrollReadiness : null,
+        pendingLeavesCount,
+        totalEmployeesCount,
+        presentTodayCount
       });
       return;
     }
     if (request.method === "POST" && request.url === "/api/attendance/check-in") {
       const user = await requireUser(request, response);
       if (!user) return;
-      const scheduleError = getCheckInRestriction(new Date(), user);
+      const now = new Date();
+      const scheduleError = getCheckInRestriction(now, user);
       if (scheduleError) { sendJson(response, 409, { error: scheduleError }); return; }
+      const leaveRestriction = await getApprovedLeaveRestriction(user.id, now);
+      if (leaveRestriction) { sendJson(response, 409, { error: leaveRestriction }); return; }
       const currentSession = await prisma.attendanceSession.findUnique({ where: { employeeId: user.id } });
       if (currentSession) { sendJson(response, 409, { error: "Active attendance session already exists", session: databaseAttendanceSessionToApi(currentSession) }); return; }
       const created = await prisma.attendanceSession.create({ data: { id: randomUUID(), employeeId: user.id, checkInAt: new Date(), device: request.headers["user-agent"] ?? "Browser device", ipAddress: getRequestIp(request), location: "Headquarters" } });
@@ -401,9 +437,37 @@ const server = createServer(async (request, response) => {
       const body = await readJsonBody<Partial<LeaveWorkflowConfig>>(request);
       const current = await getDatabaseLeaveWorkflow();
       const next = { ...current, ...body, defaultAnnualLeaveDays: typeof body.defaultAnnualLeaveDays === "number" ? Math.max(0, Math.floor(body.defaultAnnualLeaveDays)) : current.defaultAnnualLeaveDays };
-      const record = await prisma.leaveWorkflowConfig.upsert({ where: { id: "default" }, update: next, create: { id: "default", ...next } });
+      const record = await prisma.$transaction(async (transaction) => {
+        const updatedWorkflow = await transaction.leaveWorkflowConfig.upsert({ where: { id: "default" }, update: next, create: { id: "default", ...next } });
+        await transaction.systemSetting.upsert({
+          where: { id: "default" },
+          update: {
+            requireHrApproval: next.requireHrApproval,
+            blockAnnualLeaveOverBalance: next.annualLeaveRequiresBalance,
+            attachmentRequiredForSickLeave: next.attachmentRequiredForSickLeave,
+            defaultAnnualLeaveDays: next.defaultAnnualLeaveDays
+          },
+          create: {
+            id: "default",
+            requireHrApproval: next.requireHrApproval,
+            blockAnnualLeaveOverBalance: next.annualLeaveRequiresBalance,
+            attachmentRequiredForSickLeave: next.attachmentRequiredForSickLeave,
+            defaultAnnualLeaveDays: next.defaultAnnualLeaveDays
+          }
+        });
+        return updatedWorkflow;
+      });
+      const synced = databaseLeaveWorkflowToApi(record);
+      Object.assign(leaveWorkflowConfig, synced);
+      systemSettings.leavePolicy = {
+        ...systemSettings.leavePolicy,
+        requireHrApproval: synced.requireHrApproval,
+        blockAnnualLeaveOverBalance: synced.annualLeaveRequiresBalance,
+        attachmentRequiredForSickLeave: synced.attachmentRequiredForSickLeave,
+        defaultAnnualLeaveDays: synced.defaultAnnualLeaveDays
+      };
       await addDatabaseAudit(user.id, "leave.workflow.updated", "leave-workflow");
-      sendJson(response, 200, { workflow: databaseLeaveWorkflowToApi(record) });
+      sendJson(response, 200, { workflow: synced });
       return;
     }
 
@@ -420,9 +484,9 @@ const server = createServer(async (request, response) => {
       if (!user) return;
       if (user.role === "Payroll") { sendJson(response, 403, { error: "Forbidden" }); return; }
       const body = request.headers["content-type"]?.startsWith("multipart/form-data") ? await readMultipartLeaveBody(request, request.headers["content-type"], user.id) : await readJsonBody<{ type?: LeaveType; startDate?: string; endDate?: string; reason?: string; attachmentName?: string; attachment?: LeaveAttachment; submitMode?: "draft" | "submit" }>(request);
-      const validationError = validateLeaveRequestBody(body, user.id, undefined, true);
-      if (validationError) { sendJson(response, 400, { error: validationError }); return; }
       const workflow = await getDatabaseLeaveWorkflow();
+      const validationError = validateLeaveRequestBody(body, user.id, undefined, true, workflow);
+      if (validationError) { sendJson(response, 400, { error: validationError }); return; }
       const days = calculateLeaveDays(body.startDate ?? "", body.endDate ?? "");
       if (body.submitMode !== "draft" && workflow.annualLeaveRequiresBalance && body.type === "Annual Leave" && days > user.remainingLeaveDays) { sendJson(response, 409, { error: "Leave request exceeds remaining balance" }); return; }
       const existingRequests = await getDatabaseLeaveRequests();
@@ -431,6 +495,9 @@ const server = createServer(async (request, response) => {
       if (body.submitMode !== "draft" && !managerId) { sendJson(response, 409, { error: "No active manager is assigned to this employee" }); return; }
       const attachment = normalizeAttachment(body.attachment, user.id);
       const record = await prisma.leaveRequest.create({ data: { id: randomUUID(), employeeId: user.id, managerId, type: leaveTypeToDatabase(body.type ?? "Annual Leave"), startDate: dateOnlyValue(body.startDate ?? ""), endDate: dateOnlyValue(body.endDate ?? ""), days, reason: body.reason?.trim() ?? "", attachmentName: attachment?.name || body.attachmentName?.trim() || null, status: body.submitMode === "draft" ? "DRAFT" : "PENDING_MANAGER", ...(attachment ? { attachment: { create: { name: attachment.name, mimeType: attachment.mimeType, size: attachment.size, url: attachment.url, storageKey: attachment.storageKey, dataUrl: attachment.dataUrl, uploadedAt: new Date(attachment.uploadedAt), uploadedBy: attachment.uploadedBy } } } : {}) }, include: { employee: true, attachment: true } });
+      if (body.submitMode !== "draft" && managerId) {
+        await addDatabaseNotification({ recipientId: managerId, title: "New leave request", message: `${user.name} submitted a ${body.type ?? "Leave"} request (${days} day(s)).`, category: "LEAVE" });
+      }
       await addDatabaseAudit(user.id, body.submitMode === "draft" ? "leave.request.draft_saved" : "leave.request.created", record.id);
       sendJson(response, 201, { request: databaseLeaveRequestToApi(record) });
       return;
@@ -465,6 +532,7 @@ const server = createServer(async (request, response) => {
       const managerId = await resolveActiveManagerId(record.employee.managerId);
       if (!managerId) { sendJson(response, 409, { error: "No active manager is assigned to this employee" }); return; }
       const updated = await prisma.leaveRequest.update({ where: { id: requestId }, data: { status: "PENDING_MANAGER", managerId }, include: { employee: true, attachment: true } });
+      await addDatabaseNotification({ recipientId: managerId, title: "New leave request", message: `${record.employee.name} submitted a ${requestItem.type} request (${requestItem.days} day(s)).`, category: "LEAVE" });
       await addDatabaseAudit(user.id, "leave.request.submitted", requestId);
       sendJson(response, 200, { request: databaseLeaveRequestToApi(updated) });
       return;
@@ -476,7 +544,8 @@ const server = createServer(async (request, response) => {
       const requestId = request.url.split("/")[3];
       const record = await prisma.leaveRequest.findUnique({ where: { id: requestId }, include: { employee: true, attachment: true } });
       const requestItem = record ? databaseLeaveRequestToApi(record) : null;
-      if (!record || !requestItem || !canCancelLeaveRequest(user, requestItem)) { sendJson(response, 403, { error: "Forbidden" }); return; }
+      const workflow = await getDatabaseLeaveWorkflow();
+      if (!record || !requestItem || !canCancelLeaveRequest(user, requestItem, workflow)) { sendJson(response, 403, { error: "Forbidden" }); return; }
       const updated = await prisma.leaveRequest.update({ where: { id: requestId }, data: { status: "CANCELLED" }, include: { employee: true, attachment: true } });
       await addDatabaseAudit(user.id, "leave.request.cancelled", requestId);
       sendJson(response, 200, { request: databaseLeaveRequestToApi(updated) });
@@ -514,7 +583,11 @@ const server = createServer(async (request, response) => {
           await transaction.user.update({ where: { id: record.employeeId }, data: { remainingLeaveDays } });
         }
         for (const log of generatedLogs) {
-          await transaction.attendanceLog.create({ data: { id: log.id, employeeId: log.employeeId, managerId: log.managerId || null, workDate: dateOnlyValue(log.workDate), totalMinutes: 0, overtimeMinutes: 0, status: "ON_LEAVE", adjustmentStatus: "NONE", payrollLocked: false } });
+          const logWorkDate = dateOnlyValue(log.workDate);
+          const existingLog = await transaction.attendanceLog.findFirst({ where: { employeeId: log.employeeId, workDate: logWorkDate }, select: { id: true } });
+          if (!existingLog) {
+            await transaction.attendanceLog.create({ data: { id: log.id, employeeId: log.employeeId, managerId: log.managerId || null, workDate: logWorkDate, totalMinutes: 0, overtimeMinutes: 0, status: "ON_LEAVE", adjustmentStatus: "NONE", payrollLocked: false } });
+          }
         }
         return { updated, remainingLeaveDays };
       });
@@ -680,6 +753,7 @@ const server = createServer(async (request, response) => {
         await recalculateDatabasePayrollPeriod(periodId, user.id, "confirmed");
         await prisma.payrollPeriod.update({ where: { id: periodId }, data: { status: "CONFIRMED", confirmedById: user.id, confirmedAt: new Date() } });
         const period = await getDatabasePayrollPeriod(periodId);
+        await addDatabaseNotification({ recipientRole: "Payroll", title: "Payroll period confirmed", message: `${period?.name ?? "Payroll period"} has been confirmed and is ready to lock.`, category: "PAYROLL" });
         await addDatabaseAudit(user.id, "payroll.period.confirmed", periodId);
         sendJson(response, 200, { period: (await scopeDatabasePayrollPeriods([period!], user))[0] });
         return;
@@ -694,6 +768,7 @@ const server = createServer(async (request, response) => {
         ]);
         await addDatabasePayrollVersion(periodId, user.id, "locked");
         const period = await getDatabasePayrollPeriod(periodId);
+        await addDatabaseNotification({ recipientRole: "HR", title: "Payroll period locked", message: `${period?.name ?? "Payroll period"} has been locked.`, category: "PAYROLL" });
         await addDatabaseAudit(user.id, "payroll.period.locked", periodId);
         sendJson(response, 200, { period: (await scopeDatabasePayrollPeriods([period!], user))[0] });
         return;
@@ -765,6 +840,12 @@ const server = createServer(async (request, response) => {
         await transaction.attendanceAdjustment.upsert({ where: { attendanceLogId: logId }, update: { reason: body.reason?.trim() || "Attendance adjustment requested", requestedById: user.id, status: "PENDING", decidedById: null, decidedAt: null }, create: { attendanceLogId: logId, reason: body.reason?.trim() || "Attendance adjustment requested", requestedById: user.id, status: "PENDING" } });
         return transaction.attendanceLog.update({ where: { id: logId }, data: { adjustmentStatus: "PENDING" }, include: { employee: true } });
       });
+      await addDatabaseNotification({
+        ...(record.managerId ? { recipientId: record.managerId } : { recipientRole: "HR" as const }),
+        title: "Attendance adjustment requested",
+        message: `${record.employee.name} requested an attendance adjustment for ${log.workDate}.`,
+        category: "ADJUSTMENT"
+      });
       await addDatabaseAudit(user.id, "attendance.adjustment.requested", logId);
       sendJson(response, 200, { log: databaseAttendanceLogToApi(updated) });
       return;
@@ -782,6 +863,12 @@ const server = createServer(async (request, response) => {
       const updated = await prisma.$transaction(async (transaction) => {
         await transaction.attendanceAdjustment.updateMany({ where: { attendanceLogId: logId }, data: { status: approved ? "APPROVED" : "REJECTED", decidedById: user.id, decidedAt: new Date() } });
         return transaction.attendanceLog.update({ where: { id: logId }, data: { adjustmentStatus: approved ? "APPROVED" : "REJECTED", ...(approved ? { status: "ADJUSTED" as const } : {}) }, include: { employee: true } });
+      });
+      await addDatabaseNotification({
+        recipientId: record.employeeId,
+        title: approved ? "Attendance adjustment approved" : "Attendance adjustment rejected",
+        message: `Your attendance adjustment for ${log.workDate} was ${approved ? "approved" : "rejected"}.`,
+        category: "ADJUSTMENT"
       });
       await addDatabaseAudit(user.id, `attendance.adjustment.${action}d`, logId);
       sendJson(response, 200, { log: databaseAttendanceLogToApi(updated) });
@@ -819,7 +906,9 @@ server.on("error", (error: NodeJS.ErrnoException) => {
 });
 
 async function startServer() {
-  syncSystemSettingsCache(await getDatabaseSystemSettings());
+  const [settings, workflow] = await Promise.all([getDatabaseSystemSettings(), getDatabaseLeaveWorkflow()]);
+  syncSystemSettingsCache(settings);
+  Object.assign(leaveWorkflowConfig, workflow);
   server.listen(port, () => {
     console.log(`Workforce Pro API listening on http://localhost:${port}`);
   });
@@ -871,7 +960,7 @@ async function recalculateDatabasePayrollPeriod(periodId: string, actorId: strin
   ]);
   const startDate = period.startDate.toISOString().slice(0, 10);
   const endDate = period.endDate.toISOString().slice(0, 10);
-  const businessDays = countBusinessDays(startDate, endDate);
+  const businessDays = countBusinessDays(startDate, endDate, systemSettings);
   const rows = employees.map((employee) => {
     const employeeLogs = logs.filter((log) => log.employeeId === employee.id);
     const row: PayrollSummaryRow = { employeeId: employee.id, employeeName: employee.name, department: employee.department, standardHours: businessDays * 8, workedHours: 0, overtimeHours: 0, paidLeaveHours: 0, unpaidLeaveHours: 0, missingHours: 0, lateCount: 0, earlyLeaveCount: 0, missingLogCount: 0, totalPayableHours: 0 };
@@ -889,7 +978,7 @@ async function recalculateDatabasePayrollPeriod(periodId: string, actorId: strin
     });
     row.workedHours = roundHours(row.workedHours);
     row.overtimeHours = roundHours(row.overtimeHours);
-    row.totalPayableHours = roundHours(row.workedHours + row.overtimeHours + row.paidLeaveHours);
+    row.totalPayableHours = computeTotalPayableHours(row.workedHours, row.paidLeaveHours);
     row.missingHours = Math.max(0, roundHours(row.standardHours - row.workedHours - row.paidLeaveHours - row.unpaidLeaveHours));
     return row;
   });
@@ -910,23 +999,6 @@ async function addDatabasePayrollVersion(periodId: string, actorId: string, acti
   return prisma.payrollVersion.create({ data: { payrollPeriodId: periodId, version: (latest._max.version ?? 0) + 1, action, actorId, notes: `${action} with ${rowCount} employee row(s) and ${period.warnings.length} warning(s)` } });
 }
 
-function countBusinessDays(startDate: string, endDate: string) {
-  let count = 0;
-  const cursor = dateOnlyValue(startDate);
-  const end = dateOnlyValue(endDate);
-  while (cursor <= end) {
-    const day = cursor.getUTCDay();
-    const isoDate = cursor.toISOString().slice(0, 10);
-    const isHoliday = systemSettings.holidays.some((holiday) => isoDate >= holiday.startDate && isoDate <= holiday.endDate);
-    if (day !== 0 && day !== 6 && !isHoliday) count += 1;
-    cursor.setUTCDate(cursor.getUTCDate() + 1);
-  }
-  return count;
-}
-
-function roundHours(value: number) {
-  return Math.round(value * 100) / 100;
-}
 function toPayrollExportRows(period: PayrollPeriod) {
   return [
     ["Employee", "Department", "Standard", "Worked", "Overtime", "Paid leave", "Unpaid leave", "Missing", "Status"],
@@ -1010,7 +1082,7 @@ function buildEmployee(body: Partial<User>): User {
     employmentStatus: locked ? "Locked" : (body.employmentStatus ?? "Active"),
     attendancePolicy: body.attendancePolicy?.trim() || "Office check-in",
     leavePolicy: body.leavePolicy?.trim() || "Annual 12 days",
-    remainingLeaveDays: Number.isFinite(body.remainingLeaveDays) ? Number(body.remainingLeaveDays) : 12,
+    remainingLeaveDays: Number.isFinite(body.remainingLeaveDays) ? Number(body.remainingLeaveDays) : (systemSettings.leavePolicy.defaultAnnualLeaveDays > 0 ? systemSettings.leavePolicy.defaultAnnualLeaveDays : 12),
     locked
   };
 }
@@ -1167,12 +1239,12 @@ function validateRegisterBody(body: { name?: string; email?: string; role?: User
   return "";
 }
 
-function validateLeaveRequestBody(body: { type?: LeaveType; startDate?: string; endDate?: string; attachmentName?: string; attachment?: LeaveAttachment }, employeeId: string, ignoredRequestId?: string, allowDraft = false) {
+function validateLeaveRequestBody(body: { type?: LeaveType; startDate?: string; endDate?: string; attachmentName?: string; attachment?: LeaveAttachment }, employeeId: string, ignoredRequestId?: string, allowDraft = false, workflow: LeaveWorkflowConfig = leaveWorkflowConfig) {
   const allowedTypes: LeaveType[] = ["Annual Leave", "Sick Leave", "Unpaid Leave", "Compensatory Leave"];
   if (!body.type || !allowedTypes.includes(body.type)) return "Invalid leave type";
   if (!body.startDate || !body.endDate) return "Leave dates are required";
   if (calculateLeaveDays(body.startDate, body.endDate) <= 0) return "Invalid leave date range";
-  if (leaveWorkflowConfig.attachmentRequiredForSickLeave && body.type === "Sick Leave" && !body.attachmentName && !body.attachment?.name) return "Attachment is required for sick leave";
+  if (workflow.attachmentRequiredForSickLeave && body.type === "Sick Leave" && !body.attachmentName && !body.attachment?.name) return "Attachment is required for sick leave";
   return "";
 }
 
@@ -1183,11 +1255,11 @@ function getRoleScopedLeaveRequests(requests: LeaveRequest[], user: { id: string
   return requests;
 }
 
-function canCancelLeaveRequest(user: { id: string; role: string }, request: LeaveRequest) {
+function canCancelLeaveRequest(user: { id: string; role: string }, request: LeaveRequest, workflow: LeaveWorkflowConfig = leaveWorkflowConfig) {
   if (user.role === "Admin") return request.status !== "Approved";
   if (request.employeeId !== user.id) return false;
   if (request.status === "Draft") return true;
-  return leaveWorkflowConfig.allowEmployeeCancelBeforeManager && request.status === "Pending Manager";
+  return workflow.allowEmployeeCancelBeforeManager && request.status === "Pending Manager";
 }
 
 function canApproveLeaveRequest(user: { id: string; role: string }, request: LeaveRequest) {
@@ -1198,10 +1270,7 @@ function canApproveLeaveRequest(user: { id: string; role: string }, request: Lea
 }
 
 function calculateLeaveDays(startDate: string, endDate: string) {
-  const start = new Date(`${startDate}T00:00:00`);
-  const end = new Date(`${endDate}T00:00:00`);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) return 0;
-  return Math.floor((end.getTime() - start.getTime()) / 86400000) + 1;
+  return getWorkingDates(startDate, endDate, systemSettings).length;
 }
 
 function hasLeaveOverlap(requests: LeaveRequest[], employeeId: string, startDate: string, endDate: string, ignoredRequestId?: string) {
@@ -1216,10 +1285,9 @@ function hasLeaveOverlap(requests: LeaveRequest[], employeeId: string, startDate
 }
 
 function createLeaveAttendanceLogs(request: LeaveRequest): AttendanceLog[] {
-  return Array.from({ length: request.days }, (_, index) => {
-    const date = new Date(`${request.startDate}T00:00:00`);
-    date.setDate(date.getDate() + index);
-    const workDate = date.toISOString().slice(0, 10);
+  const workingDates = getWorkingDates(request.startDate, request.endDate, systemSettings);
+  return workingDates.map((workDate, index) => {
+    const date = dateOnlyValue(workDate);
     return {
       id: `leave-log-${request.id}-${index + 1}`,
       employeeId: request.employeeId,
@@ -1613,8 +1681,11 @@ async function handleQuickAttendance(request: IncomingMessage, response: ServerR
 
   quickAttendanceAttempts.delete(rateKey);
   if (action === "check-in") {
-    const scheduleError = getCheckInRestriction(new Date(), employee);
+    const nowDate = new Date();
+    const scheduleError = getCheckInRestriction(nowDate, employee);
     if (scheduleError) { await addQuickAttendanceAudit(employee.id, action, request, false); sendJson(response, 409, { success: false, error: scheduleError }); return; }
+    const leaveRestriction = await getApprovedLeaveRestriction(employee.id, nowDate);
+    if (leaveRestriction) { await addQuickAttendanceAudit(employee.id, action, request, false); sendJson(response, 409, { success: false, error: leaveRestriction }); return; }
     const currentSession = await prisma.attendanceSession.findUnique({ where: { employeeId: employee.id } });
     if (currentSession) { await addQuickAttendanceAudit(employee.id, action, request, false); sendJson(response, 409, { success: false, error: "Active attendance session already exists" }); return; }
     const checkInAt = new Date();
@@ -1821,6 +1892,17 @@ function readJsonBody<T>(request: IncomingMessage): Promise<T> {
 }
 
 
+
+async function getApprovedLeaveRestriction(employeeId: string, now: Date) {
+  const local = getLocalDateContext(now);
+  const workDate = dateOnlyValue(local.isoDate);
+  const [onLeaveLog, approvedLeave] = await Promise.all([
+    prisma.attendanceLog.findFirst({ where: { employeeId, workDate, status: "ON_LEAVE" }, select: { id: true } }),
+    prisma.leaveRequest.findFirst({ where: { employeeId, status: "APPROVED", startDate: { lte: workDate }, endDate: { gte: workDate } }, select: { id: true } })
+  ]);
+  if (onLeaveLog || approvedLeave) return "Check-in is unavailable on an approved leave day";
+  return "";
+}
 
 function getCheckInRestriction(now: Date, _user: object) {
   const local = getLocalDateContext(now);

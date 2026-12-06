@@ -382,7 +382,7 @@ function calculatePayrollRows(startDate: string, endDate: string, logs: Attendan
     if (log.status === "Late") row.lateCount += 1;
     if (log.status === "Early Leave") row.earlyLeaveCount += 1;
     if (log.status === "Missing Check-out" || log.adjustmentStatus === "Pending") row.missingLogCount += 1;
-    row.totalPayableHours = roundHours(row.workedHours + row.overtimeHours + row.paidLeaveHours);
+    row.totalPayableHours = roundHours(row.workedHours + row.paidLeaveHours);
     row.missingHours = Math.max(0, roundHours(row.standardHours - row.workedHours - row.paidLeaveHours - row.unpaidLeaveHours));
     map.set(employeeId, row);
   }
@@ -425,14 +425,15 @@ function getScopeText(user: User, t: Translation) {
 }
 
 function countBusinessDays(startDate: string, endDate: string, settings: SystemSettings) {
+  const workDays = settings.workSchedules[0]?.workDays?.length ? settings.workSchedules[0].workDays : [1, 2, 3, 4, 5];
   let count = 0;
   const cursor = new Date(`${startDate}T00:00:00`);
   const end = new Date(`${endDate}T00:00:00`);
   while (cursor <= end) {
     const day = cursor.getDay();
-    const isoDate = cursor.toISOString().slice(0, 10);
+    const isoDate = `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, "0")}-${String(cursor.getDate()).padStart(2, "0")}`;
     const isHoliday = settings.holidays.some((holiday) => isoDate >= holiday.startDate && isoDate <= holiday.endDate);
-    if (day !== 0 && day !== 6 && !isHoliday) count += 1;
+    if (workDays.includes(day) && !isHoliday) count += 1;
     cursor.setDate(cursor.getDate() + 1);
   }
   return count;

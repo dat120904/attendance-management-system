@@ -164,6 +164,9 @@ type DashboardResponse = {
   remainingLeaveDays: number;
   managerAlerts: string[];
   payrollReadiness: string | null;
+  pendingLeavesCount?: number;
+  totalEmployeesCount?: number;
+  presentTodayCount?: number;
 };
 
 export async function fetchDashboard(token: string) {
